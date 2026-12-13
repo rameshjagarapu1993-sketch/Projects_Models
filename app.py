@@ -1,23 +1,39 @@
 from __future__ import annotations
 
-import re
-import shutil
 import os
+import re
+import secrets
+import shutil
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from fastapi.security import APIKeyHeader
 
 from churn_analysis import run_analysis
 
 
 OUTPUT_ROOT = Path(os.environ.get("CHURN_OUTPUT_DIR", "/tmp/churn-output"))
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # stays under Vercel's request size limit
+
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_api_key(key: str | None = Depends(api_key_header)) -> None:
+    valid_keys = [
+        k.strip() for k in os.environ.get("API_KEYS", "").split(",") if k.strip()
+    ]
+    if not key or not any(
+        secrets.compare_digest(key.encode(), valid.encode()) for valid in valid_keys
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
 
 app = FastAPI(
     title="Customer Churn Analysis API",
     description="Upload a customer CSV to run churn analysis and retrieve its reports.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -35,10 +51,12 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/analyze")
+@app.post("/analyze", dependencies=[Depends(require_api_key)])
 def analyze(file: UploadFile = File(...)) -> dict[str, object]:
     if not file.filename or Path(file.filename).suffix.lower() != ".csv":
         raise HTTPException(status_code=400, detail="Upload a CSV file.")
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="CSV must be 4 MB or smaller.")
 
     run_id = uuid4().hex
     run_directory = OUTPUT_ROOT / run_id
@@ -70,7 +88,10 @@ def analyze(file: UploadFile = File(...)) -> dict[str, object]:
     }
 
 
-@app.get("/runs/{run_id}/artifacts/{filename}")
+@app.get(
+    "/runs/{run_id}/artifacts/{filename}",
+    dependencies=[Depends(require_api_key)],
+)
 def download_artifact(run_id: str, filename: str) -> FileResponse:
     if not re.fullmatch(r"[a-f0-9]{32}", run_id):
         raise HTTPException(status_code=404, detail="Analysis run not found.")
